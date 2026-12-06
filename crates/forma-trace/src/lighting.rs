@@ -1,6 +1,6 @@
-//! Scene lights, camera and sky used by ray casting and the opt-in `forma-trace` renderer.
+//! Lights, camera and sky declared by a `forma-trace` script.
 //!
-//! These are plain data. They never affect geometry, booleans or exports.
+//! These are plain data used only by the renderer. They never affect geometry, booleans or exports.
 
 use forma_core::math::Vec3;
 
@@ -22,7 +22,7 @@ pub struct Light {
     pub pos: Vec3,
     /// Direction the light travels, for `Sun` lights (unit length).
     pub dir: Vec3,
-    /// Linear RGB colour `0..=1`.
+    /// Display sRGB colour `0..=1`, like `mat(color=...)`; converted to linear when rendering.
     pub color: [f32; 3],
     pub power: f64,
     /// Sphere radius for `Sphere` lights.
@@ -94,7 +94,15 @@ impl Camera {
     /// with `aspect = width / height`. `lens` is a uniform disc sample in `[-1, 1]^2` used when `aperture > 0`.
     pub fn ray(&self, sx: f64, sy: f64, aspect: f64, lens: (f64, f64)) -> (Vec3, Vec3) {
         let fwd = (self.target - self.eye).normalized();
-        let right = fwd.cross(self.up).normalized();
+        let up_hint = if fwd.cross(self.up).len_sq() > 1e-12 {
+            self.up
+        } else if fwd.cross(Vec3::Y).len_sq() > 1e-12 {
+            // Looking straight along `up` (e.g. a top-down shot): any other axis gives a valid frame.
+            Vec3::Y
+        } else {
+            Vec3::X
+        };
+        let right = fwd.cross(up_hint).normalized();
         let up = right.cross(fwd);
         let half_h = (self.fov_deg.to_radians() * 0.5).tan();
         let dir = (fwd + right * (sx * half_h * aspect) + up * (sy * half_h)).normalized();
@@ -112,7 +120,7 @@ impl Camera {
     }
 }
 
-/// Vertical gradient environment light (`top` towards +Z, `bottom` towards -Z), linear RGB.
+/// Vertical gradient environment light (`top` towards +Z, `bottom` towards -Z). Colours are linear RGB radiance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sky {
     pub top: [f32; 3],
@@ -149,6 +157,15 @@ impl Sky {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_looking_straight_down_still_spans_the_image() {
+        let cam = Camera::look_at(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, 40.0);
+        let (_, a) = cam.ray(-1.0, -1.0, 1.0, (0.0, 0.0));
+        let (_, b) = cam.ray(1.0, 1.0, 1.0, (0.0, 0.0));
+        assert!(a.is_finite() && b.is_finite());
+        assert!((a - b).len() > 0.1, "corner rays must differ: {a:?} {b:?}");
+    }
 
     #[test]
     fn centre_ray_points_at_target_and_dof_converges_on_focus() {

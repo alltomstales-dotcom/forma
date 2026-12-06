@@ -25,7 +25,8 @@ OPTIONS:
   --seed N          noise seed (default 1; keep fixed across frames to avoid flicker)
   --threads N       worker threads (default: all cores)
   --var name=value  predefine a script variable (repeatable), e.g. --var t=0.25 for animation
-  --strict          fail on non-manifold geometry
+  --no-strict       allow non-manifold geometry (strict watertight checks are on by default,
+                    as in `forma eval`; raypath beams are always exempt)
 
 Extra statements understood by forma-trace (everything else is normal Forma-Pipe):
   light(kind=\"point\"|\"sphere\"|\"sun\", at=(x,y,z), dir=(x,y,z), color=(r,g,b), power=P, radius=R)
@@ -53,7 +54,7 @@ fn parse(args: &[String]) -> Result<(String, Args), String> {
         out: None,
         settings: Settings::default(),
         vars: Vec::new(),
-        strict: false,
+        strict: true,
     };
     let take = |name: &str, it: &mut std::slice::Iter<'_, String>| -> Result<String, String> {
         it.next().cloned().ok_or(format!("{name} needs a value"))
@@ -68,7 +69,10 @@ fn parse(args: &[String]) -> Result<(String, Args), String> {
                 a.settings.height = h.parse().map_err(|_| "bad height")?;
                 if a.settings.width == 0
                     || a.settings.height == 0
-                    || a.settings.width * a.settings.height > 64_000_000
+                    || a.settings
+                        .width
+                        .checked_mul(a.settings.height)
+                        .is_none_or(|px| px > 64_000_000)
                 {
                     return Err("size out of range".into());
                 }
@@ -77,7 +81,10 @@ fn parse(args: &[String]) -> Result<(String, Args), String> {
             "--depth" => {
                 a.settings.max_depth = take("--depth", &mut it)?
                     .parse()
-                    .map_err(|_| "bad --depth")?
+                    .map_err(|_| "bad --depth")?;
+                if a.settings.max_depth == 0 {
+                    return Err("--depth must be at least 1".into());
+                }
             }
             "--exposure" => {
                 a.settings.exposure = take("--exposure", &mut it)?
@@ -107,6 +114,7 @@ fn parse(args: &[String]) -> Result<(String, Args), String> {
                 ));
             }
             "--strict" => a.strict = true,
+            "--no-strict" => a.strict = false,
             other => return Err(format!("unknown option {other}")),
         }
     }

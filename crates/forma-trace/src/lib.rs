@@ -269,6 +269,31 @@ impl<'a> World<'a> {
         vis
     }
 
+    /// Radiance of the nearest sphere light hit by `ray` before `t_max`, if any. A sphere light of
+    /// power `P` and radius `r` has radiance `P / (pi r^2)`, which matches its point-like sampling.
+    fn sphere_light_hit(&self, ray: &Ray, t_max: f64) -> Option<[f64; 3]> {
+        let mut best: Option<(f64, [f64; 3])> = None;
+        for l in self.lights {
+            if l.kind != LightKind::Sphere || l.radius <= 0.0 {
+                continue;
+            }
+            let oc = ray.o - l.pos;
+            let b = oc.dot(ray.d);
+            let c = oc.dot(oc) - l.radius * l.radius;
+            let disc = b * b - c;
+            if disc < 0.0 {
+                continue;
+            }
+            let sq = disc.sqrt();
+            let t = if -b - sq > self.eps { -b - sq } else { -b + sq };
+            if t > self.eps && t < t_max && best.is_none_or(|(bt, _)| t < bt) {
+                let le = scale(lin_rgb(l.color), l.power / (PI * l.radius * l.radius));
+                best = Some((t, le));
+            }
+        }
+        best.map(|(_, le)| le)
+    }
+
     /// Direct light from all explicit lights at a surface point.
     #[expect(
         clippy::too_many_arguments,
@@ -345,8 +370,19 @@ impl<'a> World<'a> {
         let mut depth = 0;
         // True while the path has only been refracted: escaping then sees the (dimmed) backdrop.
         let mut bg_chain = true;
+        // True after a bounce that skipped light sampling (glass, mirror-like metal): such a path
+        // must be able to hit a sphere light itself, or chrome and glass would never show highlights.
+        let mut sees_lights = false;
         while depth < max_depth {
-            let Some(hit) = self.scene.closest(&ray, self.eps * 0.5, f64::INFINITY) else {
+            let hit = self.scene.closest(&ray, self.eps * 0.5, f64::INFINITY);
+            if sees_lights {
+                let t_max = hit.as_ref().map_or(f64::INFINITY, |h| h.t);
+                if let Some(le) = self.sphere_light_hit(&ray, t_max) {
+                    add_to(&mut l, mul(thr, le));
+                    break;
+                }
+            }
+            let Some(hit) = hit else {
                 let sky_l = self.sky.radiance(ray.d);
                 add_to(
                     &mut l,
@@ -378,6 +414,7 @@ impl<'a> World<'a> {
             let geo = if hit.front { hit.geo_n } else { -hit.geo_n };
 
             if s.transmission >= 0.5 || (s.transmission > 0.0 && rng.f() < s.transmission) {
+                sees_lights = true;
                 // Dielectric: reflect or refract with Fresnel probability.
                 let (n1, n2) = if hit.front {
                     (1.0, s.ior)
@@ -429,10 +466,12 @@ impl<'a> World<'a> {
                     ]
                 };
                 let diffuse = scale(s.albedo, 1.0 - s.metallic);
-                if lum(diffuse) > 1e-5 || s.alpha > 0.003 {
+                let sampled_lights = lum(diffuse) > 1e-5 || s.alpha > 0.003;
+                if sampled_lights {
                     let d = self.direct(&hit, n, wo, s, f0, diffuse, rng);
                     add_to(&mut l, mul(thr, d));
                 }
+                sees_lights = !sampled_lights;
                 let spec_w = lum(f0).max(0.02);
                 let diff_w = lum(diffuse);
                 let p_spec = if diff_w < 1e-5 {
@@ -476,8 +515,11 @@ impl<'a> World<'a> {
                 };
             }
 
+            if !thr.iter().all(|v| v.is_finite()) {
+                break;
+            }
             let m = thr[0].max(thr[1]).max(thr[2]);
-            if !(m.is_finite()) || m <= 1e-5 {
+            if m <= 1e-5 {
                 break;
             }
             if depth > 3 {
@@ -532,10 +574,10 @@ pub fn render(world: &World<'_>, cam: &Camera, st: &Settings) -> Image {
                             };
                             let (o, d) = cam.ray(sx, sy, aspect, lens);
                             let mut c = world.radiance(Ray { o, d }, st.max_depth, &mut rng);
-                            let m = c[0].max(c[1]).max(c[2]);
-                            if !m.is_finite() {
+                            if !c.iter().all(|v| v.is_finite()) {
                                 continue;
                             }
+                            let m = c[0].max(c[1]).max(c[2]);
                             if m > st.clamp {
                                 c = scale(c, st.clamp / m);
                             }
@@ -744,6 +786,29 @@ mod tests {
             top > bottom + 0.05,
             "top {top} should reflect brighter sky than bottom {bottom}"
         );
+    }
+
+    #[test]
+    fn mirror_reflects_a_sphere_light() {
+        // A perfect mirror skips light sampling, so the light must be found by the reflected ray.
+        let mut floor = make_box(40.0, 40.0, 0.2, 1);
+        floor.translate(Vec3::new(0.0, 0.0, -0.1));
+        floor.assign_material(mat([1.0, 1.0, 1.0], 1.0, 0.0, 0.0), None);
+        let ts = TraceScene::from_meshes(&[("f", &floor)]);
+        let lights = [Light::sphere(
+            Vec3::new(0.0, 4.0, 4.0),
+            [1.0, 1.0, 1.0],
+            50.0,
+            0.5,
+        )];
+        let world = World::new(&ts, &lights, uniform_sky(0.0));
+        let mut rng = Rng::new(7);
+        // From (0, -4, 4) through the origin, the mirror sends the ray to (0, 4, 4): the light.
+        let d = Vec3::new(0.0, 4.0, -4.0).normalized();
+        let hit = world.radiance(Ray::new(Vec3::new(0.0, -4.0, 4.0), d), 4, &mut rng);
+        let miss = world.radiance(Ray::new(Vec3::new(3.0, -4.0, 4.0), d), 4, &mut rng);
+        assert!(hit[0] > 1.0, "highlight {hit:?}");
+        assert!(miss[0] < 1e-6, "no highlight off-axis {miss:?}");
     }
 
     #[test]

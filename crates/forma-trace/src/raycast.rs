@@ -7,8 +7,7 @@
 //!   (transmission, `ior`) using the law of reflection, Snell's law and total internal reflection,
 //!   returning the polyline the light travels. This is what draws ray diagrams.
 //!
-//! Physically based rendering lives in the separate opt-in `forma-trace` crate; this module has no
-//! dependencies beyond `forma-core` itself.
+//! The renderer in this crate (`lib.rs`) shades the hits; this module only finds them.
 
 use forma_core::math::{Aabb, Vec3};
 use forma_core::mesh::{Material, PolyMesh};

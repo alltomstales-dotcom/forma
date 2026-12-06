@@ -1,7 +1,7 @@
 //! Script front-end: evaluates a Forma-Pipe script and handles the trace-only statements.
 //!
-//! Core Forma knows nothing about lights or rays. `forma-trace` splits the script into statements,
-//! hands ordinary statements to [`forma_lang::eval_script`] in order, and handles these itself:
+//! Core Forma knows nothing about lights or rays. `forma-trace` finds these statements, evaluates the
+//! rest of the script with [`forma_lang::eval_script`] in a single pass, and then handles them itself:
 //!
 //! ```text
 //! light(kind="point"|"sphere"|"sun", at=(x,y,z), dir=(x,y,z), color=(r,g,b), power=P, radius=R)
@@ -11,15 +11,20 @@
 //! name = raypath((x,y,z), (dx,dy,dz), r=, reveal=, start=, ior_shift=, events=, sides=, length=) [| mat(...) ...]
 //! ```
 //!
-//! `raypath` traces the light's path through the mirrors and glass declared *above* it and adds a
-//! thin tube part along that path (e.g. a glowing beam). Arguments may be numbers, script variables
-//! or expressions; tuples are evaluated component by component.
+//! `raypath` traces the light's path through the mirrors and glass declared *above* it (every part
+//! that is not purely emissive) and adds a thin tube part along that path, e.g. a glowing beam.
+//!
+//! Arguments may be any scalar Forma expression: numbers, variables (including `_locals`), `def`
+//! macros and math. Each argument is evaluated where its statement stands in the script, so a variable
+//! reassigned later does not change it. `raycast` results are scalars on the returned scene, but later
+//! statements in the same script cannot use them.
 
 use crate::lighting::{Camera, Light, Sky};
 use crate::raycast::{raypath_mesh_window, Ray, TraceScene};
 use forma_core::math::Vec3;
 use forma_core::Scene;
 use forma_lang::{eval_script, Dialect};
+use std::collections::HashMap;
 
 /// Lights, camera and sky declared by a script, plus notes from `raycast`/`raypath`.
 #[derive(Debug, Clone, Default)]
@@ -30,41 +35,268 @@ pub struct TraceSetup {
     pub notes: Vec<String>,
 }
 
-/// Evaluate `src` into `scene`, returning the trace-only declarations.
-pub fn eval_trace_script(scene: &mut Scene, src: &str) -> Result<TraceSetup, String> {
-    let mut setup = TraceSetup::default();
-    let mut pending = String::new();
-    // Number of source lines `pending` spans (blank padding included), so that line numbers in
-    // forma-lang errors match the user's file even though trace statements are cut out.
-    let mut pending_lines = 0usize;
-    for (line_no, stmt) in split_statements(src) {
-        match classify(&stmt) {
-            Stmt::Forma => {
-                while pending_lines + 1 < line_no {
-                    pending.push('\n');
-                    pending_lines += 1;
-                }
-                pending.push_str(&stmt);
-                pending.push('\n');
-                pending_lines += stmt.lines().count().max(1);
-            }
-            other => {
-                flush(scene, &mut pending)?;
-                pending_lines = 0;
-                handle(scene, &mut setup, other).map_err(|e| format!("line {line_no}: {e}"))?;
-            }
+/// Prefix of the temporary scalars that carry trace-statement arguments through `forma-lang`.
+/// No leading `_`: such names are not stored on the scene.
+const SLOT: &str = "forma_trace_arg";
+/// Prefix of the geometry checkpoints that `raycast`/`raypath` trace against.
+const CP: &str = "forma_trace_cp";
+
+/// A forma-lang error on a trace statement's line came from one of its argument expressions: find
+/// which one (re-evaluating them one by one on a copy of the scene, only on this error path) and
+/// name it, e.g. `line 3: light(): power: unknown identifier 'x'`.
+fn label_error(
+    err: &str,
+    calls: &[(usize, Stmt)],
+    slots: &Slots,
+    lines: &[String],
+    pristine: &Scene,
+) -> String {
+    let line = err
+        .strip_prefix("line ")
+        .and_then(|r| r.split(':').next())
+        .and_then(|n| n.trim().parse::<usize>().ok());
+    let Some((call, (l, st))) =
+        line.and_then(|l| calls.iter().enumerate().find(|(_, (cl, _))| *cl == l))
+    else {
+        return err.to_string();
+    };
+    let prefix = lines[..l.saturating_sub(1).min(lines.len())].join("\n");
+    for (k, expr, label) in &slots.exprs {
+        if *k != call {
+            continue;
+        }
+        let probe = format!("{prefix}\n{SLOT}_probe = ({expr})");
+        let mut scratch = pristine.clone();
+        if let Err(e) = eval_script(&mut scratch, Dialect::Pipe, &probe) {
+            let rest = e.split_once(':').map_or(e.as_str(), |(_, r)| r).trim();
+            return format!("line {l}: {label}: {rest}");
         }
     }
-    flush(scene, &mut pending)?;
+    let rest = err.split_once(':').map_or(err, |(_, r)| r).trim();
+    format!("line {l}: {}(): {rest}", st.call_name())
+}
+
+/// Evaluate `src` into `scene`, returning the trace-only declarations.
+///
+/// The Forma part of the script runs in one `eval_script` call (so `def` macros, `_locals`, groups and
+/// line numbers behave exactly as in `forma eval`). Each trace statement is replaced in place by
+/// assignments of its non-literal arguments to temporary scalars, which are read back and removed.
+pub fn eval_trace_script(scene: &mut Scene, src: &str) -> Result<TraceSetup, String> {
+    let mut lines: Vec<String> = src.lines().map(str::to_string).collect();
+    let mut calls: Vec<(usize, Stmt)> = Vec::new();
+    let mut slots = Slots::default();
+    // Geometry checkpoint each raycast/raypath traces against (a new one only after Forma statements).
+    let mut cps: Vec<Option<String>> = Vec::new();
+    let mut n_cps = 0usize;
+    let mut forma_since_cp = true;
+    for (line_no, stmt) in split_statements(src) {
+        let st = classify(&stmt);
+        if st == Stmt::Forma {
+            forma_since_cp = true;
+            continue;
+        }
+        let call = calls.len();
+        let mut assigns = slots.collect(call, &st);
+        if matches!(st, Stmt::Raycast { .. } | Stmt::Raypath { .. }) {
+            if forma_since_cp {
+                n_cps += 1;
+                forma_since_cp = false;
+                assigns.push(format!("checkpoint(\"{CP}{n_cps}\")"));
+            }
+            cps.push(Some(format!("{CP}{n_cps}")));
+        } else {
+            cps.push(None);
+        }
+        let first = line_no - 1;
+        let span = stmt.lines().count().max(1);
+        for line in lines.iter_mut().skip(first).take(span) {
+            line.clear();
+        }
+        if let Some(line) = lines.get_mut(first) {
+            *line = assigns.join("; ");
+        }
+        calls.push((line_no, st));
+    }
+
+    let program = lines.join("\n");
+    if !program.trim().is_empty() {
+        let pristine = scene.clone();
+        if let Err(e) = eval_script(scene, Dialect::Pipe, &program) {
+            return Err(label_error(&e, &calls, &slots, &lines, &pristine));
+        }
+    }
+    let vals = slots.read_back(scene, &calls)?;
+
+    let mut setup = TraceSetup::default();
+    let mut optics: HashMap<String, TraceScene> = HashMap::new();
+    let mut tails: Vec<(usize, String)> = Vec::new();
+    for (call, (line_no, st)) in calls.into_iter().enumerate() {
+        let ctx = Ctx {
+            vals: &vals,
+            call,
+            line: line_no,
+        };
+        let optics = match cps.get(call).cloned().flatten() {
+            Some(tag) => {
+                if !optics.contains_key(&tag) {
+                    let mut snap = scene.clone();
+                    snap.rollback(&tag).map_err(|e| e.to_string())?;
+                    optics.insert(tag.clone(), TraceScene::from_scene_optical(&snap));
+                }
+                optics.get(&tag)
+            }
+            None => None,
+        };
+        handle(scene, &mut setup, optics, &mut tails, &ctx, st)
+            .map_err(|e| format!("line {line_no}: {e}"))?;
+    }
+    if !tails.is_empty() {
+        // `name = name | mat(...)` for each raypath, at its own line so errors point at it.
+        let mut prog = String::new();
+        let mut at = 1;
+        for (line_no, stmt) in tails {
+            while at < line_no {
+                prog.push('\n');
+                at += 1;
+            }
+            prog.push_str(&stmt);
+        }
+        // Same strict exemption as when the beams were added.
+        let strict = std::mem::replace(&mut scene.strict_manifold, false);
+        let res = eval_script(scene, Dialect::Pipe, &prog);
+        scene.strict_manifold = strict;
+        res?;
+    }
     Ok(setup)
 }
 
-fn flush(scene: &mut Scene, pending: &mut String) -> Result<(), String> {
-    if !pending.trim().is_empty() {
-        eval_script(scene, Dialect::Pipe, pending)?;
+/// Non-literal argument expressions of every trace statement, keyed by (statement, expression text).
+#[derive(Default)]
+struct Slots {
+    exprs: Vec<(usize, String, String)>,
+}
+
+impl Slots {
+    fn name(i: usize) -> String {
+        format!("{SLOT}{i}")
     }
-    pending.clear();
-    Ok(())
+
+    /// Register the statement's scalar expressions; returns the assignments that replace it.
+    fn collect(&mut self, call: usize, st: &Stmt) -> Vec<String> {
+        let text = match st {
+            Stmt::Forma => return Vec::new(),
+            Stmt::Light(a) | Stmt::Camera(a) | Stmt::Sky(a) => a,
+            Stmt::Raycast { args, .. } | Stmt::Raypath { args, .. } => args,
+        };
+        let mut out = Vec::new();
+        for (k, v) in split_args(&strip_comments(text)) {
+            let label = format!(
+                "{}(): {}",
+                st.call_name(),
+                k.as_deref().unwrap_or("argument")
+            );
+            let v = v.trim();
+            if v.starts_with('"') {
+                continue;
+            }
+            let comps: Vec<String> = match tuple_inner(v) {
+                Some(inner) => split_args(inner).into_iter().map(|(_, c)| c).collect(),
+                None => vec![v.to_string()],
+            };
+            for c in comps {
+                let c = c.trim().to_string();
+                if c.is_empty() || c.parse::<f64>().is_ok() {
+                    continue;
+                }
+                if !self.exprs.iter().any(|(k, e, _)| *k == call && *e == c) {
+                    out.push(format!("{} = ({c})", Self::name(self.exprs.len())));
+                    self.exprs.push((call, c, label.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Read every slot's value, then remove the slots from the scene again.
+    fn read_back(&self, scene: &mut Scene, calls: &[(usize, Stmt)]) -> Result<Vals, String> {
+        let mut vals = Vals::default();
+        let mut err = None;
+        for (i, (call, expr, label)) in self.exprs.iter().enumerate() {
+            let name = Self::name(i);
+            match scene.get_scalar(&name) {
+                Some(v) => {
+                    vals.map.insert((*call, expr.clone()), v);
+                }
+                None => {
+                    if scene.part_names().contains(&name) {
+                        scene.remove_part(&name).map_err(|e| e.to_string())?;
+                    }
+                    let line = calls.get(*call).map_or(0, |c| c.0);
+                    err.get_or_insert(format!(
+                        "line {line}: {label}: '{expr}' is not a finite number"
+                    ));
+                }
+            }
+        }
+        if !self.exprs.is_empty() {
+            let keep: Vec<(String, f64)> = scene
+                .scalars()
+                .iter()
+                .filter(|(k, _)| !k.starts_with(SLOT))
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            scene.clear_scalars();
+            for (k, v) in keep {
+                scene.set_scalar(k, v);
+            }
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(vals),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Vals {
+    map: HashMap<(usize, String), f64>,
+}
+
+/// Where a statement's argument values come from.
+struct Ctx<'v> {
+    vals: &'v Vals,
+    call: usize,
+    line: usize,
+}
+
+impl Ctx<'_> {
+    fn num(&self, expr: &str) -> Result<f64, String> {
+        let e = expr.trim();
+        if let Ok(v) = e.parse::<f64>() {
+            return Ok(v);
+        }
+        self.vals
+            .map
+            .get(&(self.call, e.to_string()))
+            .copied()
+            .ok_or_else(|| format!("'{e}' is not a number"))
+    }
+
+    fn tuple(&self, expr: &str) -> Result<Vec<f64>, String> {
+        let e = expr.trim();
+        let inner =
+            tuple_inner(e).ok_or_else(|| format!("expected a tuple like (x, y, z), got '{e}'"))?;
+        split_args(inner)
+            .into_iter()
+            .map(|(_, v)| self.num(&v))
+            .collect()
+    }
+}
+
+fn tuple_inner(e: &str) -> Option<&str> {
+    e.strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .or_else(|| e.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
 }
 
 /// Remove `#` comments (outside strings) from every line of `s`.
@@ -100,6 +332,19 @@ enum Stmt {
         args: String,
         tail: String,
     },
+}
+
+impl Stmt {
+    fn call_name(&self) -> &'static str {
+        match self {
+            Stmt::Forma => "forma",
+            Stmt::Light(_) => "light",
+            Stmt::Camera(_) => "camera",
+            Stmt::Sky(_) => "sky",
+            Stmt::Raycast { .. } => "raycast",
+            Stmt::Raypath { .. } => "raypath",
+        }
+    }
 }
 
 /// Split into top-level statements: a new statement starts on a line at bracket depth 0 that does
@@ -262,23 +507,23 @@ fn split_args(s: &str) -> Vec<(Option<String>, String)> {
         .collect()
 }
 
-struct Args<'s> {
+struct Args<'c> {
     pos: Vec<String>,
     kw: Vec<(String, String)>,
-    scene: &'s mut Scene,
+    ctx: &'c Ctx<'c>,
     call: &'static str,
 }
 
-impl<'s> Args<'s> {
+impl<'c> Args<'c> {
     fn new(
-        scene: &'s mut Scene,
+        ctx: &'c Ctx<'c>,
         call: &'static str,
         text: &str,
         allowed: &[&str],
     ) -> Result<Self, String> {
         let mut pos = Vec::new();
         let mut kw = Vec::new();
-        for (k, v) in split_args(text) {
+        for (k, v) in split_args(&strip_comments(text)) {
             match k {
                 Some(k) => {
                     if !allowed.contains(&k.as_str()) {
@@ -292,12 +537,7 @@ impl<'s> Args<'s> {
                 None => pos.push(v),
             }
         }
-        Ok(Self {
-            pos,
-            kw,
-            scene,
-            call,
-        })
+        Ok(Self { pos, kw, ctx, call })
     }
 
     fn raw(&self, idx: Option<usize>, names: &[&str]) -> Option<String> {
@@ -309,25 +549,23 @@ impl<'s> Args<'s> {
         idx.and_then(|i| self.pos.get(i).cloned())
     }
 
-    fn num(
-        &mut self,
-        idx: Option<usize>,
-        names: &[&str],
-        default: Option<f64>,
-    ) -> Result<f64, String> {
+    fn num(&self, idx: Option<usize>, names: &[&str], default: Option<f64>) -> Result<f64, String> {
         match self.raw(idx, names) {
-            Some(v) => {
-                eval_num(self.scene, &v).map_err(|e| format!("{}(): {}: {e}", self.call, names[0]))
-            }
+            Some(v) => self
+                .ctx
+                .num(&v)
+                .map_err(|e| format!("{}(): {}: {e}", self.call, names[0])),
             None => default.ok_or(format!("{}(): missing {}", self.call, names[0])),
         }
     }
 
-    fn vec3(&mut self, idx: Option<usize>, names: &[&str]) -> Result<Option<Vec3>, String> {
+    fn vec3(&self, idx: Option<usize>, names: &[&str]) -> Result<Option<Vec3>, String> {
         let Some(v) = self.raw(idx, names) else {
             return Ok(None);
         };
-        let c = eval_tuple(self.scene, &v)
+        let c = self
+            .ctx
+            .tuple(&v)
             .map_err(|e| format!("{}(): {}: {e}", self.call, names[0]))?;
         if c.len() != 3 {
             return Err(format!("{}(): {} needs 3 numbers", self.call, names[0]));
@@ -339,11 +577,13 @@ impl<'s> Args<'s> {
         Ok(Some(p))
     }
 
-    fn rgb(&mut self, names: &[&str]) -> Result<Option<[f32; 3]>, String> {
+    fn rgb(&self, names: &[&str]) -> Result<Option<[f32; 3]>, String> {
         let Some(v) = self.raw(None, names) else {
             return Ok(None);
         };
-        let c = eval_tuple(self.scene, &v)
+        let c = self
+            .ctx
+            .tuple(&v)
             .map_err(|e| format!("{}(): {}: {e}", self.call, names[0]))?;
         if c.len() < 3 || c.iter().any(|x| !x.is_finite() || *x < 0.0) {
             return Err(format!(
@@ -360,43 +600,19 @@ impl<'s> Args<'s> {
     }
 }
 
-fn eval_num(scene: &mut Scene, expr: &str) -> Result<f64, String> {
-    let e = expr.trim();
-    if let Ok(v) = e.parse::<f64>() {
-        return Ok(v);
-    }
-    if e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        if let Some(v) = scene.get_scalar(e) {
-            return Ok(v);
-        }
-    }
-    // Scalars whose names start with `_` are not stored on the scene, so use a plain name.
-    const TMP: &str = "forma_trace_tmp";
-    eval_script(scene, Dialect::Pipe, &format!("{TMP} = ({e})"))?;
-    scene
-        .get_scalar(TMP)
-        .ok_or_else(|| format!("'{e}' is not a number"))
-}
-
-fn eval_tuple(scene: &mut Scene, expr: &str) -> Result<Vec<f64>, String> {
-    let e = expr.trim();
-    let inner = e
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-        .or_else(|| e.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
-        .ok_or_else(|| format!("expected a tuple like (x, y, z), got '{e}'"))?;
-    split_args(inner)
-        .into_iter()
-        .map(|(_, v)| eval_num(scene, &v))
-        .collect()
-}
-
-fn handle(scene: &mut Scene, setup: &mut TraceSetup, stmt: Stmt) -> Result<(), String> {
+fn handle(
+    scene: &mut Scene,
+    setup: &mut TraceSetup,
+    optics: Option<&TraceScene>,
+    tails: &mut Vec<(usize, String)>,
+    ctx: &Ctx<'_>,
+    stmt: Stmt,
+) -> Result<(), String> {
     match stmt {
         Stmt::Forma => Ok(()),
         Stmt::Light(text) => {
-            let mut a = Args::new(
-                scene,
+            let a = Args::new(
+                ctx,
                 "light",
                 &text,
                 &["kind", "at", "pos", "dir", "color", "power", "radius"],
@@ -448,8 +664,8 @@ fn handle(scene: &mut Scene, setup: &mut TraceSetup, stmt: Stmt) -> Result<(), S
             Ok(())
         }
         Stmt::Camera(text) => {
-            let mut a = Args::new(
-                scene,
+            let a = Args::new(
+                ctx,
                 "camera",
                 &text,
                 &[
@@ -477,7 +693,7 @@ fn handle(scene: &mut Scene, setup: &mut TraceSetup, stmt: Stmt) -> Result<(), S
             Ok(())
         }
         Stmt::Sky(text) => {
-            let mut a = Args::new(scene, "sky", &text, &["top", "bottom", "power", "bg"])?;
+            let a = Args::new(ctx, "sky", &text, &["top", "bottom", "power", "bg"])?;
             let mut sky = Sky::default();
             if let Some(c) = a.rgb(&["top"])? {
                 sky.top = c;
@@ -491,7 +707,7 @@ fn handle(scene: &mut Scene, setup: &mut TraceSetup, stmt: Stmt) -> Result<(), S
             Ok(())
         }
         Stmt::Raycast { name, args } => {
-            let mut a = Args::new(scene, "raycast", &args, &["origin", "o", "dir", "d"])?;
+            let a = Args::new(ctx, "raycast", &args, &["origin", "o", "dir", "d"])?;
             let origin = a
                 .vec3(Some(0), &["origin", "o"])?
                 .ok_or("raycast(): missing origin (x, y, z)")?;
@@ -501,8 +717,7 @@ fn handle(scene: &mut Scene, setup: &mut TraceSetup, stmt: Stmt) -> Result<(), S
             if dir.len_sq() < 1e-18 {
                 return Err("raycast(): dir must be non-zero".into());
             }
-            drop(a);
-            let ts = TraceScene::from_scene_optical(scene);
+            let ts = optics.ok_or("raycast(): no geometry snapshot")?;
             let t = match ts.closest(&Ray::new(origin, dir), ts.epsilon(), f64::INFINITY) {
                 Some(h) => {
                     let part = ts.obj_names.get(h.obj as usize).map_or("?", String::as_str);
@@ -537,7 +752,7 @@ fn handle(scene: &mut Scene, setup: &mut TraceSetup, stmt: Stmt) -> Result<(), S
                 "sides",
                 "length",
             ];
-            let mut a = Args::new(scene, "raypath", &args, &allowed)?;
+            let a = Args::new(ctx, "raypath", &args, &allowed)?;
             let origin = a
                 .vec3(Some(0), &["origin", "o"])?
                 .ok_or("raypath(): missing origin (x, y, z)")?;
@@ -560,8 +775,8 @@ fn handle(scene: &mut Scene, setup: &mut TraceSetup, stmt: Stmt) -> Result<(), S
                 Some(_) => Some(a.num(None, &["length"], None)?),
                 None => None,
             };
-            drop(a);
-            let ts = TraceScene::from_scene_optical(scene);
+            // The geometry as it stood at this statement; beams added here never block each other.
+            let ts = optics.ok_or("raypath(): no geometry snapshot")?;
             let length = length.unwrap_or_else(|| ts.diagonal().max(1.0));
             let segs = ts.trace_optical(Ray::new(origin, dir), events, shift, length);
             let op_id = scene.next_op();
@@ -569,9 +784,12 @@ fn handle(scene: &mut Scene, setup: &mut TraceSetup, stmt: Stmt) -> Result<(), S
             if mesh.faces.is_empty() {
                 return Ok(()); // nothing revealed yet: no part
             }
-            scene
-                .set_part(name.clone(), mesh)
-                .map_err(|e| format!("raypath(): {e}"))?;
+            // Beams are display geometry: tube segments overlap at every bend, so they are exempt
+            // from the strict watertight check that the rest of the script runs under.
+            let strict = std::mem::replace(&mut scene.strict_manifold, false);
+            let added = scene.set_part(name.clone(), mesh);
+            scene.strict_manifold = strict;
+            added.map_err(|e| format!("raypath(): {e}"))?;
             setup.notes.push(format!(
                 "raypath {name}: {} segments, last event {:?}",
                 segs.len(),
@@ -579,7 +797,7 @@ fn handle(scene: &mut Scene, setup: &mut TraceSetup, stmt: Stmt) -> Result<(), S
             ));
             if !tail.is_empty() {
                 let tail = tail.strip_prefix('|').unwrap_or(&tail).trim();
-                eval_script(scene, Dialect::Pipe, &format!("{name} = {name} | {tail}"))?;
+                tails.push((ctx.line, format!("{name} = {name} | {tail}")));
             }
             Ok(())
         }
@@ -685,6 +903,59 @@ mod tests {
 
     fn near(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn macros_and_locals_survive_trace_statements() {
+        let src = "def leg(h) = box(1, 1, h)\n\
+                   _p = 3\n\
+                   light(kind=\"point\", at=(0, 0, _p * 2))\n\
+                   a = leg(_p) | move(_p - 1, 0, 0)\n\
+                   camera(at=(0, -5, _p), look=(0, 0, 0))\n\
+                   b = leg(1)";
+        let (scene, setup) = eval(src);
+        assert!(near(setup.lights[0].pos.z, 6.0));
+        assert!(near(setup.camera.expect("camera").eye.z, 3.0));
+        assert!(near(z_range(&scene, "a").1 - z_range(&scene, "a").0, 3.0));
+        assert!(scene.part_names().iter().any(|n| n == "b"));
+    }
+
+    #[test]
+    fn argument_slots_do_not_leak_into_the_scene() {
+        let (scene, _) =
+            eval("k = 2\nlight(kind=\"point\", at=(0, 0, k + 1), power=k * 10)\nc = box(1, 1, 1)");
+        assert!(
+            scene.scalars().keys().all(|k| !k.starts_with(SLOT)),
+            "{:?}",
+            scene.scalars()
+        );
+        assert!(scene.part_names().iter().all(|n| !n.starts_with(SLOT)));
+        assert_eq!(scene.get_scalar("k"), Some(2.0));
+    }
+
+    #[test]
+    fn mesh_valued_argument_is_an_error_and_leaves_no_part() {
+        let mut scene = Scene::new();
+        let e = eval_trace_script(
+            &mut scene,
+            "ball = sphere(1)\nlight(kind=\"point\", at=(0, 0, 3), power=ball)",
+        )
+        .unwrap_err();
+        assert!(e.contains("light(): power"), "{e}");
+        assert!(scene.part_names().iter().all(|n| !n.starts_with(SLOT)));
+    }
+
+    #[test]
+    fn raypath_beams_are_exempt_from_strict_mode() {
+        let mut scene = Scene::new();
+        scene.strict_manifold = true;
+        let src =
+            "m = box(2, 2, 0.1) | mat(\"mirror\", color=(1, 1, 1), metallic=1, roughness=0)\n\
+                   beam = raypath((0.2, 0, 2), (0.3, 0, -1), r=0.01, length=6)\n\
+                     | mat(\"beam\", color=(0, 0, 0), emissive=(1, 1, 0), emissive_strength=3)";
+        eval_trace_script(&mut scene, src).expect("strict scene accepts the bent beam");
+        assert!(scene.strict_manifold, "strict mode restored");
+        assert!(scene.part_names().iter().any(|n| n == "beam"));
     }
 
     // ---- statement splitting ---------------------------------------------------------------------

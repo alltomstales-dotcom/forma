@@ -14,9 +14,10 @@ cargo run --release -p forma-trace -- render examples/trace/glass_and_chrome.for
 
 ## Script statements
 
-A `forma-trace` script is an ordinary Forma-Pipe script plus these statements. Ordinary statements
-are evaluated by `forma-lang` in order; the ones below are handled by `forma-trace`, so a plain
-`forma eval` never sees them.
+A `forma-trace` script is an ordinary Forma-Pipe script plus the statements below. `forma-trace`
+evaluates the Forma part in a single `forma-lang` pass (so `def` macros, `_locals`, groups and line
+numbers work as usual) and handles these statements itself. Plain `forma eval` does not know them and
+reports an unknown function, so keep trace scripts for `forma-trace`.
 
 | Statement | Meaning |
 |---|---|
@@ -25,11 +26,17 @@ are evaluated by `forma-lang` in order; the ones below are handled by `forma-tra
 | `light(kind="sun", dir=(x,y,z), power=P)` | Distant light travelling along `dir`. |
 | `camera(at=(x,y,z), look=(x,y,z), fov=F, up=(x,y,z), aperture=A, focus=D)` | Pinhole or thin-lens camera. |
 | `sky(top=(r,g,b), bottom=(r,g,b), power=P, bg=B)` | Gradient environment. `bg` dims only the directly visible backdrop, so a dark background can still light chrome. |
-| `name = raycast((x,y,z), (dx,dy,dz))` | Scalar: distance to the first hit (`-1` on a miss). |
+| `name = raycast((x,y,z), (dx,dy,dz))` | Scalar on the resulting scene: distance to the first hit (`-1` on a miss). Later statements cannot use it. |
 | `name = raypath(origin, dir, r=, reveal=, start=, ior_shift=, events=, sides=, length=) \| mat(...)` | Traces a ray through the mirrors and glass declared above it (Snell's law, total internal reflection, mirror bounces) and adds a thin tube part along the path. `start`/`reveal` (0..1) show a window of it, e.g. a light pulse travelling through an instrument. `ior_shift` offsets the glass index for colour dispersion. |
 
-Arguments can be numbers, script variables or expressions. Without `light`/`camera`/`sky` the
-renderer adds a studio setup that frames the scene.
+Arguments can be any scalar expression (numbers, variables, `def` macros, math), evaluated where
+the statement stands. `raycast`/`raypath` see the geometry as it was at that line. Without
+`light`/`camera`/`sky` the renderer adds a studio setup that frames the scene.
+
+Scripts run with strict watertight checks by default, like `forma eval` (`--no-strict` turns them
+off). `raypath` beams are display geometry and always exempt: their tube segments overlap at bends.
+
+Colours: `light(color=...)` is display sRGB like `mat(color=...)`; `sky` colours are linear radiance.
 
 ## Materials
 
@@ -41,7 +48,7 @@ and `emissive` + `emissive_strength` (glowing parts; `--bloom` adds a glow halo)
 
 ```text
 forma-trace render <script.forma | -> --out img.png [--size WxH] [--spp N] [--depth N]
-                   [--exposure E] [--bloom B] [--seed N] [--threads N] [--var name=value] [--strict]
+                   [--exposure E] [--bloom B] [--seed N] [--threads N] [--var name=value] [--no-strict]
 forma-trace info   <script.forma | ->
 ```
 
