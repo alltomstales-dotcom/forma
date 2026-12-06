@@ -34,14 +34,23 @@ pub struct TraceSetup {
 pub fn eval_trace_script(scene: &mut Scene, src: &str) -> Result<TraceSetup, String> {
     let mut setup = TraceSetup::default();
     let mut pending = String::new();
+    // Number of source lines `pending` spans (blank padding included), so that line numbers in
+    // forma-lang errors match the user's file even though trace statements are cut out.
+    let mut pending_lines = 0usize;
     for (line_no, stmt) in split_statements(src) {
         match classify(&stmt) {
             Stmt::Forma => {
+                while pending_lines + 1 < line_no {
+                    pending.push('\n');
+                    pending_lines += 1;
+                }
                 pending.push_str(&stmt);
                 pending.push('\n');
+                pending_lines += stmt.lines().count().max(1);
             }
             other => {
                 flush(scene, &mut pending)?;
+                pending_lines = 0;
                 handle(scene, &mut setup, other).map_err(|e| format!("line {line_no}: {e}"))?;
             }
         }
@@ -56,6 +65,24 @@ fn flush(scene: &mut Scene, pending: &mut String) -> Result<(), String> {
     }
     pending.clear();
     Ok(())
+}
+
+/// Remove `#` comments (outside strings) from every line of `s`.
+fn strip_comments(s: &str) -> String {
+    s.lines()
+        .map(|line| {
+            let mut in_str = false;
+            for (i, c) in line.char_indices() {
+                match c {
+                    '"' => in_str = !in_str,
+                    '#' if !in_str => return &line[..i],
+                    _ => {}
+                }
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[derive(Debug, PartialEq)]
@@ -76,14 +103,23 @@ enum Stmt {
 }
 
 /// Split into top-level statements: a new statement starts on a line at bracket depth 0 that does
-/// not continue a pipe (`| ...`). Comments (`#`) are kept inside the statement text. Returns the
+/// not continue a pipe (`| ...`, possibly after blank or comment lines). Comments (`#`) are kept
+/// inside the statement text. Returns the
 /// 1-based line where each statement starts.
 fn split_statements(src: &str) -> Vec<(usize, String)> {
     let mut out: Vec<(usize, String)> = Vec::new();
     let mut depth: i32 = 0;
-    for (i, line) in src.lines().enumerate() {
+    let lines: Vec<&str> = src.lines().collect();
+    for (i, line) in lines.iter().copied().enumerate() {
         let t = line.trim_start();
-        let continues = depth > 0 || t.starts_with('|');
+        // Like forma-lang, a pipe may continue past blank and comment-only lines.
+        let before_pipe = (t.is_empty() || t.starts_with('#'))
+            && lines[i + 1..]
+                .iter()
+                .map(|l| l.trim_start())
+                .find(|l| !l.is_empty() && !l.starts_with('#'))
+                .is_some_and(|l| l.starts_with('|'));
+        let continues = depth > 0 || t.starts_with('|') || before_pipe;
         if continues && !out.is_empty() {
             let last = out.last_mut().map(|s| &mut s.1);
             if let Some(s) = last {
@@ -121,7 +157,7 @@ fn classify(stmt: &str) -> Stmt {
     let t = stmt.trim();
     for (kw, mk) in [("light", 0), ("camera", 1), ("sky", 2), ("raycast", 3)] {
         if let Some(args) = call_args(t, kw) {
-            if !args.1.trim().is_empty() && !args.1.trim_start().starts_with('#') {
+            if !strip_comments(&args.1).trim().is_empty() {
                 continue;
             }
             return match mk {
@@ -146,11 +182,11 @@ fn classify(stmt: &str) -> Stmt {
                 return Stmt::Raypath {
                     name: name.to_string(),
                     args,
-                    tail: tail.trim().to_string(),
+                    tail: strip_comments(&tail).trim().to_string(),
                 };
             }
             if let Some((args, tail)) = call_args(rhs, "raycast") {
-                if tail.trim().is_empty() {
+                if strip_comments(&tail).trim().is_empty() {
                     return Stmt::Raycast {
                         name: Some(name.to_string()),
                         args,
@@ -619,6 +655,649 @@ mod tests {
             .and_then(|n| n.parse().ok())
             .unwrap_or(0);
         assert!(segs >= 3, "{:?}", setup.notes);
+    }
+
+    // ---- helpers -------------------------------------------------------------------------------
+
+    fn eval(src: &str) -> (Scene, TraceSetup) {
+        let mut scene = Scene::new();
+        let setup = eval_trace_script(&mut scene, src)
+            .unwrap_or_else(|e| panic!("script failed: {e}\n--- script ---\n{src}"));
+        (scene, setup)
+    }
+
+    fn eval_err(src: &str) -> String {
+        let mut scene = Scene::new();
+        match eval_trace_script(&mut scene, src) {
+            Ok(_) => panic!("script unexpectedly succeeded:\n{src}"),
+            Err(e) => e,
+        }
+    }
+
+    fn z_range(scene: &Scene, part: &str) -> (f64, f64) {
+        let mesh = scene.get_part(part).expect("part exists");
+        let zs = mesh.verts.iter().map(|v| v.z);
+        (
+            zs.clone().fold(f64::INFINITY, f64::min),
+            zs.fold(f64::NEG_INFINITY, f64::max),
+        )
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    // ---- statement splitting ---------------------------------------------------------------------
+
+    #[test]
+    fn split_ignores_brackets_in_comments_and_strings() {
+        let s = "# light( unbalanced (\n\
+                 a = box(1, 1, 1) | mat(\"red (ish), #1\", color=(1, 0, 0)) # trailing ((\n\
+                 b = sphere(1)  # ) ) )\n\
+                 c = box(2, 2, 2)";
+        let st = split_statements(s);
+        let lines: Vec<usize> = st.iter().map(|(l, _)| *l).collect();
+        assert_eq!(lines, vec![1, 2, 3, 4], "{st:?}");
+    }
+
+    #[test]
+    fn split_keeps_multiline_tuples_and_pipes_together() {
+        let s = "k = 1\n\
+                 light(kind=\"point\",\n\
+                       at=(0,\n\
+                           0,\n\
+                           3),\n\
+                       power=5)\n\
+                 a = box(1, 1, 1)\n\
+                     | move(1, 0, 0)\n\
+                     # a comment inside the pipe\n\
+                     | mat(\"m\", color=(1, 0, 0))\n\
+                 z = 3";
+        let st = split_statements(s);
+        let lines: Vec<usize> = st.iter().map(|(l, _)| *l).collect();
+        assert_eq!(lines, vec![1, 2, 7, 11], "{st:?}");
+    }
+
+    #[test]
+    fn split_handles_crlf_blank_lines_and_missing_trailing_newline() {
+        let st = split_statements("\r\n\r\na = box(1, 1, 1)\r\n\r\n\r\nb = box(1, 1, 1)");
+        let lines: Vec<usize> = st.iter().map(|(l, _)| *l).collect();
+        assert_eq!(lines, vec![3, 6], "{st:?}");
+        assert!(split_statements("").is_empty());
+        assert!(split_statements("\n  \n\t\n").is_empty());
+    }
+
+    #[test]
+    fn split_tolerates_stray_closing_brackets() {
+        let st = split_statements("a = box(1, 1, 1))\nb = box(1, 1, 1)");
+        assert_eq!(st.len(), 2, "{st:?}");
+    }
+
+    #[test]
+    fn split_args_respects_strings_and_nesting() {
+        let a = split_args("kind=\"a,b)\", at=(1, 2, 3), [4, 5], r = 2");
+        assert_eq!(a.len(), 4, "{a:?}");
+        assert_eq!(a[0], (Some("kind".into()), "\"a,b)\"".into()));
+        assert_eq!(a[1], (Some("at".into()), "(1, 2, 3)".into()));
+        assert_eq!(a[2], (None, "[4, 5]".into()));
+        assert_eq!(a[3], (Some("r".into()), "2".into()));
+        // `==` is not a keyword assignment; `=` inside a string value stays in the value.
+        assert_eq!(split_args("a == b")[0].0, None);
+        assert_eq!(
+            split_args("kind=\"x=y\"")[0],
+            (Some("kind".into()), "\"x=y\"".into())
+        );
+        assert!(split_args("").is_empty());
+    }
+
+    // ---- classification --------------------------------------------------------------------------
+
+    #[test]
+    fn keyword_prefixed_names_stay_forma_statements() {
+        for stmt in [
+            "lights = box(1, 1, 1)",
+            "skyline = box(1, 1, 1)",
+            "camera_rig = box(1, 1, 1)",
+            "light_count = 3",
+            "sky = box(1, 1, 1)",
+            "light = box(1, 1, 1)",
+            "raycasting = box(1, 1, 1)",
+            "raypath_a = box(1, 1, 1)",
+            "# light(kind=\"point\")",
+            "x = 1 == 1",
+        ] {
+            assert_eq!(classify(stmt), Stmt::Forma, "{stmt}");
+        }
+        // But a space before the parenthesis is still a call.
+        assert!(matches!(classify("light (at=(0, 0, 1))"), Stmt::Light(_)));
+        assert!(matches!(
+            classify("raypath_a = raypath((0, 0, 1), (0, 0, -1))"),
+            Stmt::Raypath { .. }
+        ));
+    }
+
+    #[test]
+    fn parts_named_like_trace_keywords_are_normal_parts() {
+        let src = "lights = box(1, 1, 1) | mat(\"m\", color=(1, 0, 0))\n\
+                   skyline = sphere(1, segs=16) | move(0, 0, 3)\n\
+                   light_count = 2\n\
+                   camera_rig = box(1, 1, 1)\n\
+                   light(kind=\"point\", at=(0, 0, light_count))\n";
+        let (scene, setup) = eval(src);
+        let names = scene.part_names();
+        for n in ["lights", "skyline", "camera_rig"] {
+            assert!(names.iter().any(|p| p == n), "missing {n}: {names:?}");
+        }
+        assert_eq!(setup.lights.len(), 1, "only the real light() is a light");
+        assert!(near(setup.lights[0].pos.z, 2.0));
+        assert!(setup.camera.is_none() && setup.sky.is_none());
+    }
+
+    // ---- comments, strings, layout ---------------------------------------------------------------
+
+    #[test]
+    fn comments_with_parens_and_trace_keywords_do_not_leak() {
+        let src = "# light(kind=\"point\", at=(0, 0, 1)) -- not a real light (\n\
+                   # camera( sky( raycast( raypath(\n\
+                   a = box(1, 1, 1)  # trailing ) paren (\n\
+                   light(kind=\"point\", at=(0, 0, 3)) # note: (see below\n\
+                   sky(bg=0.5)  # )))\n\
+                   camera(at=(0, -5, 2), look=(0, 0, 0)) # \"quoted\n\
+                   # the end (";
+        let (scene, setup) = eval(src);
+        assert_eq!(setup.lights.len(), 1);
+        assert!(setup.camera.is_some() && setup.sky.is_some());
+        assert!(scene.part_names().iter().any(|n| n == "a"));
+    }
+
+    #[test]
+    fn strings_with_commas_parens_and_hashes_survive() {
+        let src = "a = box(1, 1, 1) | mat(\"red, (ish) #1\", color=(1, 0, 0))\n\
+                   light(kind=\"point\", at=(0, 0, 2), color=(1, 1, 1))\n\
+                   b = box(1, 1, 1) | move(3, 0, 0) | mat(\"x)y\", color=(0, 1, 0))\n";
+        let (scene, setup) = eval(src);
+        assert_eq!(setup.lights.len(), 1);
+        assert!(scene.part_names().iter().any(|n| n == "b"));
+    }
+
+    #[test]
+    fn trace_statements_at_start_and_end_of_file() {
+        // First line is a trace statement, last line has no trailing newline.
+        let src = "light(kind=\"point\", at=(0, 0, 3))\n\
+                   a = box(1, 1, 1)\n\
+                   t = raycast((0, 0, 5), (0, 0, -1))";
+        let (scene, setup) = eval(src);
+        assert_eq!(setup.lights.len(), 1);
+        assert!(near(scene.get_scalar("t").expect("t set"), 4.5));
+        // A script made only of trace statements works too (no Forma statement at all).
+        let (scene, setup) = eval("sky(power=2)\ncamera(at=(0, -3, 1))");
+        assert!(setup.sky.is_some() && setup.camera.is_some());
+        assert!(scene.part_names().is_empty());
+        // Empty / blank / comment-only scripts are fine.
+        for src in ["", "\n\n", "# nothing here (\n"] {
+            let (_, setup) = eval(src);
+            assert!(setup.lights.is_empty() && setup.notes.is_empty());
+        }
+    }
+
+    #[test]
+    fn crlf_scripts_evaluate() {
+        let src =
+            "a = box(1, 1, 1)\r\nlight(kind=\"sun\",\r\n  dir=(0, 0, -1))\r\nb = box(1, 1, 1)\r\n";
+        let (scene, setup) = eval(src);
+        assert_eq!(setup.lights.len(), 1);
+        assert_eq!(scene.part_names().len(), 2);
+    }
+
+    #[test]
+    fn multiline_trace_statements_evaluate() {
+        let src = "box_a = box(1, 1, 1)\n\
+                   light(\n\
+                     kind=\"sphere\",\n\
+                     at=(\n\
+                       1,\n\
+                       2,\n\
+                       3\n\
+                     ),\n\
+                     radius=0.5\n\
+                   )\n\
+                   beam = raypath((0, 0, 3),\n\
+                                  (0, 0, -1),\n\
+                                  r=0.01, length=2)\n\
+                     | mat(\"b\", color=(0, 0, 0),\n\
+                           emissive=(1, 1, 0))\n";
+        let (scene, setup) = eval(src);
+        assert_eq!(setup.lights.len(), 1);
+        assert!(near(setup.lights[0].radius, 0.5));
+        assert!(near(setup.lights[0].pos.z, 3.0));
+        assert!(scene.part_names().iter().any(|n| n == "beam"));
+    }
+
+    #[test]
+    fn forma_statements_run_in_order_around_trace_statements() {
+        // `h` is redefined between two raycasts; each must see the value current at its own line.
+        let src = "h = 2\n\
+                   a = box(2, 2, 2) | move(0, 0, h)\n\
+                   t1 = raycast((0, 0, 10), (0, 0, -1))\n\
+                   del(\"a\")\n\
+                   h = 5\n\
+                   b = box(2, 2, 2) | move(0, 0, h)\n\
+                   t2 = raycast((0, 0, 10), (0, 0, -1))\n";
+        let (scene, _) = eval(src);
+        assert!(
+            near(scene.get_scalar("t1").expect("t1"), 7.0),
+            "box a top at z=3"
+        );
+        assert!(
+            near(scene.get_scalar("t2").expect("t2"), 4.0),
+            "box b top at z=6"
+        );
+    }
+
+    // ---- lights / camera / sky -------------------------------------------------------------------
+
+    #[test]
+    fn light_kinds_and_defaults() {
+        let (_, setup) = eval(
+            "light(at=(1, 2, 3))\n\
+             light(kind=\"POINT\", pos=(0, 0, 1), color=(1, 0.5, 0.25), power=7)\n\
+             light(kind=\"sphere\", at=(0, 0, 2), radius=0.4, power=3)\n\
+             light(kind=\"area\", at=(0, 0, 2))\n\
+             light(kind=\"sun\", dir=(0, 0, -4), power=2)\n\
+             light(kind=\"distant\", dir=(3, 0, 0))\n",
+        );
+        use crate::lighting::LightKind::{Point, Sphere, Sun};
+        let kinds: Vec<_> = setup.lights.iter().map(|l| l.kind).collect();
+        assert_eq!(kinds, vec![Point, Point, Sphere, Sphere, Sun, Sun]);
+        assert!(near(setup.lights[0].power, 1.0), "default power is 1");
+        assert_eq!(setup.lights[0].color, [1.0, 1.0, 1.0]);
+        assert_eq!(setup.lights[1].color, [1.0, 0.5, 0.25]);
+        assert!(near(setup.lights[1].pos.z, 1.0), "pos= is an alias of at=");
+        assert!(near(setup.lights[2].radius, 0.4));
+        assert!(near(setup.lights[3].radius, 0.1), "default sphere radius");
+        assert!(near(setup.lights[4].dir.z, -1.0), "sun dir is normalised");
+        assert!(near(setup.lights[4].power, 2.0));
+        assert!(near(setup.lights[5].dir.x, 1.0));
+    }
+
+    #[test]
+    fn light_errors_name_the_problem() {
+        let cases = [
+            ("light(kind=\"point\")", "needs at="),
+            ("light(kind=\"sphere\")", "needs at="),
+            ("light(kind=\"sun\")", "needs dir="),
+            ("light(kind=\"sun\", dir=(0, 0, 0))", "non-zero"),
+            (
+                "light(kind=\"laser\", at=(0, 0, 1))",
+                "unknown kind 'laser'",
+            ),
+            ("light(at=(0, 0, 1), power=-1)", "power"),
+            ("light(kind=\"sphere\", at=(0, 0, 1), radius=0)", "radius"),
+            ("light(at=(0, 0))", "3 numbers"),
+            ("light(at=(0, 0, 1), color=(1, -1, 0))", "non-negative"),
+            ("light(at=(0, 0, 1), color=(1, 1))", "non-negative"),
+            ("light(at=0, power=1)", "tuple"),
+            ("light(at=(0, 0, 1/0))", "light()"),
+            ("light(at=(0, 0, nosuchvar))", "light()"),
+        ];
+        for (src, want) in cases {
+            let e = eval_err(src);
+            assert!(e.contains(want), "{src}: {e}");
+            assert!(e.starts_with("line 1:"), "{src}: {e}");
+        }
+    }
+
+    #[test]
+    fn camera_fov_range_and_arguments() {
+        for bad in ["0.5", "0", "-10", "171", "180", "1/0"] {
+            let e = eval_err(&format!("camera(at=(0, -5, 1), fov={bad})"));
+            assert!(e.contains("fov"), "fov={bad}: {e}");
+        }
+        for ok in [1.0, 40.0, 170.0] {
+            let (_, setup) = eval(&format!("camera(at=(0, -5, 1), fov={ok})"));
+            assert!(setup.camera.is_some(), "fov={ok}");
+        }
+        // Defaults, aliases, up and lens settings.
+        let (_, setup) =
+            eval("camera(eye=(0, -5, 1), target=(0, 0, 1), up=(0, 1, 0), aperture=0.1, focus=5)");
+        let cam = setup.camera.expect("camera");
+        assert!(near(cam.aperture, 0.1) && near(cam.focus, 5.0));
+        assert!(near(cam.up.y, 1.0));
+        // Negative aperture / focus are clamped to zero rather than rejected.
+        let (_, setup) = eval("camera(at=(0, -5, 1), aperture=-1, focus=-2)");
+        let cam = setup.camera.expect("camera");
+        assert!(near(cam.aperture, 0.0) && near(cam.focus, 0.0));
+        // Missing / degenerate placement.
+        assert!(eval_err("camera(fov=30)").contains("missing at"));
+        assert!(eval_err("camera(at=(1, 2, 3), look=(1, 2, 3))").contains("differ"));
+        // `look` defaults to the origin.
+        assert!(eval_err("camera(at=(0, 0, 0))").contains("differ"));
+    }
+
+    #[test]
+    fn sky_arguments() {
+        let (_, setup) = eval("sky(top=(0.1, 0.2, 0.3), bottom=(0, 0, 0), power=2, bg=-5)");
+        let sky = setup.sky.expect("sky");
+        assert_eq!(sky.top, [0.1, 0.2, 0.3]);
+        assert!(near(sky.power, 2.0));
+        assert!(near(sky.bg, 0.0), "negative bg is clamped");
+        let (_, setup) = eval("sky()");
+        let sky = setup.sky.expect("sky");
+        assert!(near(sky.power, 1.0) && near(sky.bg, 1.0));
+        assert!(eval_err("sky(top=(1, 2))").contains("non-negative"));
+    }
+
+    #[test]
+    fn unknown_keyword_arguments_are_rejected_everywhere() {
+        let cases = [
+            ("light(at=(0, 0, 1), powr=3)", "light", "powr"),
+            ("camera(at=(0, -5, 1), foc=3)", "camera", "foc"),
+            ("sky(topp=(1, 1, 1))", "sky", "topp"),
+            (
+                "t = raycast((0, 0, 1), (0, 0, -1), maxdist=3)",
+                "raycast",
+                "maxdist",
+            ),
+            (
+                "raycast((0, 0, 1), (0, 0, -1), maxdist=3)",
+                "raycast",
+                "maxdist",
+            ),
+            (
+                "b = raypath((0, 0, 1), (0, 0, -1), width=3)",
+                "raypath",
+                "width",
+            ),
+        ];
+        for (src, call, kw) in cases {
+            let e = eval_err(src);
+            assert!(e.starts_with("line 1:"), "{src}: {e}");
+            assert!(
+                e.contains(&format!("{call}(): unknown argument '{kw}'")),
+                "{src}: {e}"
+            );
+            assert!(e.contains("allowed:"), "{src}: {e}");
+        }
+    }
+
+    // ---- error line numbers ----------------------------------------------------------------------
+
+    #[test]
+    fn trace_errors_report_the_line_where_the_statement_starts() {
+        let src = "# header (\n\
+                   \n\
+                   a = box(1, 1, 1)\n\
+                   b = box(1, 1, 1)\n\
+                   \n\
+                   light(\n\
+                     kind=\"sun\"\n\
+                   )\n\
+                   sky(power=1)\n";
+        let e = eval_err(src);
+        assert!(e.starts_with("line 6:") && e.contains("dir"), "{e}");
+        // A statement on the very first line.
+        assert!(eval_err("camera(fov=30)\n").starts_with("line 1:"));
+        // And on the last line without a trailing newline, after many comment lines.
+        let e = eval_err("# a\n# b\n# c\n# d\nraycast((0, 0, 0), (0, 0, 0))");
+        assert!(e.starts_with("line 5:") && e.contains("non-zero"), "{e}");
+        // Errors in raypath too (after a multi-line pipe above).
+        let e = eval_err(
+            "a = box(1, 1, 1)\n  | move(1, 0, 0)\n  | move(1, 0, 0)\nbeam = raypath((0, 0, 1), (0, 0, -1), r=-1)",
+        );
+        assert!(
+            e.starts_with("line 4:") && e.contains("r must be > 0"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn forma_errors_keep_original_line_numbers() {
+        // The offending statement is on line 7 of the user's file, after trace statements, blank lines
+        // and comments that never reach forma-lang.
+        let src = "a = box(1, 1, 1)\n\
+                   light(kind=\"point\", at=(0, 0, 3))\n\
+                   \n\
+                   # a comment\n\
+                   camera(at=(0, -5, 1))\n\
+                   \n\
+                   b = box(1, 1, 1) @\n";
+        let e = eval_err(src);
+        assert!(e.contains("line 7"), "{e}");
+    }
+
+    #[test]
+    fn forma_errors_after_a_multiline_pipe_keep_line_numbers() {
+        let src = "a = box(1, 1, 1)\n\
+                     | move(1, 0, 0)\n\
+                     | move(1, 0, 0)\n\
+                   sky()\n\
+                   c = box(1, 1, 1) $\n";
+        let e = eval_err(src);
+        assert!(e.contains("line 5"), "{e}");
+    }
+
+    // ---- raycast ---------------------------------------------------------------------------------
+
+    #[test]
+    fn raycast_hit_miss_and_notes() {
+        let (scene, setup) = eval(
+            "floor = box(4, 4, 1)\n\
+             hit = raycast((0, 0, 5), (0, 0, -2))\n\
+             miss = raycast(o=(10, 10, 5), d=(0, 0, -1))\n\
+             raycast((0, 0, 5), (0, 0, -1))\n",
+        );
+        // The direction is normalised, so the distance is in scene units.
+        assert!(
+            near(scene.get_scalar("hit").expect("hit"), 4.5),
+            "{:?}",
+            scene.scalars()
+        );
+        assert!(near(scene.get_scalar("miss").expect("miss"), -1.0));
+        assert_eq!(setup.notes.len(), 3, "{:?}", setup.notes);
+        assert!(
+            setup.notes[0].starts_with("raycast: HIT floor"),
+            "{:?}",
+            setup.notes
+        );
+        assert!(setup.notes[1].contains("MISS"));
+        assert!(
+            setup.notes[2].contains("HIT floor"),
+            "an unnamed raycast still reports"
+        );
+    }
+
+    #[test]
+    fn raycast_argument_errors() {
+        assert!(eval_err("t = raycast((0, 0, 5))").contains("missing dir"));
+        assert!(eval_err("t = raycast()").contains("missing origin"));
+        assert!(eval_err("t = raycast((0, 0, 5), (0, 0, 0))").contains("non-zero"));
+        assert!(eval_err("t = raycast((0, 0, 5), (0, 1))").contains("3 numbers"));
+    }
+
+    #[test]
+    fn raycast_with_trailing_comment_is_still_a_raycast() {
+        let (scene, _) = eval(
+            "a = box(2, 2, 2)\n\
+             t = raycast((0, 0, 5), (0, 0, -1))  # how far is the roof? (maybe)\n\
+             raycast((0, 0, 5), (0, 0, -1)) # ditto\n",
+        );
+        assert!(near(scene.get_scalar("t").expect("t"), 4.0));
+    }
+
+    // ---- raypath ---------------------------------------------------------------------------------
+
+    const BEAM: &str = "beam = raypath((0, 0, 3), (0, 0, -1), r=0.01, length=4";
+
+    #[test]
+    fn raypath_reveal_zero_adds_no_part() {
+        let (scene, setup) = eval(&format!(
+            "{BEAM}, reveal=0) | mat(\"b\", color=(0, 0, 0), emissive=(1, 1, 0))\n"
+        ));
+        assert!(scene.part_names().is_empty(), "{:?}", scene.part_names());
+        assert!(
+            setup.notes.is_empty(),
+            "no note for an unrevealed beam: {:?}",
+            setup.notes
+        );
+        // Also without a material tail, and via an expression (t * 0).
+        let (scene, _) = eval(&format!("t = 3\n{BEAM}, reveal=t * 0)\n"));
+        assert!(scene.part_names().is_empty());
+    }
+
+    #[test]
+    fn raypath_start_and_reveal_window() {
+        // Empty scene: one straight segment of `length` = 4 from z=3 down to z=-1.
+        let (scene, _) = eval(&format!("{BEAM})\n"));
+        let (lo, hi) = z_range(&scene, "beam");
+        assert!(near(lo, -1.0) && near(hi, 3.0), "full beam: {lo}..{hi}");
+
+        let (scene, _) = eval(&format!("{BEAM}, reveal=0.5)\n"));
+        let (lo, hi) = z_range(&scene, "beam");
+        assert!(near(lo, 1.0) && near(hi, 3.0), "first half: {lo}..{hi}");
+
+        let (scene, _) = eval(&format!("{BEAM}, start=0.25, reveal=0.75)\n"));
+        let (lo, hi) = z_range(&scene, "beam");
+        assert!(near(lo, 0.0) && near(hi, 2.0), "middle half: {lo}..{hi}");
+
+        // Values outside 0..=1 are clamped, so reveal=5 equals the whole beam.
+        let (scene, _) = eval(&format!("{BEAM}, start=-3, reveal=5)\n"));
+        let (lo, hi) = z_range(&scene, "beam");
+        assert!(near(lo, -1.0) && near(hi, 3.0), "clamped: {lo}..{hi}");
+
+        // An empty or inverted window adds no part.
+        for w in ["start=0.5, reveal=0.5", "start=0.8, reveal=0.2"] {
+            let (scene, _) = eval(&format!("{BEAM}, {w})\n"));
+            assert!(scene.part_names().is_empty(), "{w}");
+        }
+    }
+
+    #[test]
+    fn raypath_bends_through_glass_and_reflects_off_mirrors() {
+        let src = "lens = sphere(1, segs=48) | mat(\"glass\", color=(1, 1, 1), transmission=1, ior=1.5, roughness=0)\n\
+                   m = box(4, 4, 0.1) | move(0, 0, -3) | mat(\"mirror\", color=(1, 1, 1), metallic=1, roughness=0)\n\
+                   beam = raypath((0.2, 0, 3), (0, 0, -1), r=0.01, length=10, events=8)\n";
+        let (scene, setup) = eval(src);
+        let note = setup
+            .notes
+            .iter()
+            .find(|n| n.starts_with("raypath beam:"))
+            .expect("note");
+        let n: usize = note
+            .split(' ')
+            .nth(2)
+            .and_then(|x| x.parse().ok())
+            .expect("segment count");
+        // Enters the lens, leaves it, bounces off the mirror and goes back up: >= 4 segments.
+        assert!(n >= 4, "{note}");
+        let (_, hi) = z_range(&scene, "beam");
+        assert!(hi >= 3.0 - 1e-9, "starts at the origin");
+    }
+
+    #[test]
+    fn raypath_events_and_sides_are_clamped() {
+        // events/sides outside their range are clamped; they must not panic or error.
+        let (scene, _) = eval(&format!("{BEAM}, events=0, sides=1)\n"));
+        // 3 sides (the minimum) -> 3 quads + 2 caps for the single segment.
+        assert_eq!(scene.get_part("beam").expect("beam").faces.len(), 5);
+        let (scene, _) = eval(&format!("{BEAM}, events=1000, sides=1000)\n"));
+        assert_eq!(
+            scene.get_part("beam").expect("beam").faces.len(),
+            34,
+            "32 sides is the maximum"
+        );
+    }
+
+    #[test]
+    fn raypath_argument_errors() {
+        assert!(eval_err("b = raypath((0, 0, 1))").contains("missing dir"));
+        assert!(eval_err("b = raypath((0, 0, 1), (0, 0, 0))").contains("non-zero"));
+        assert!(eval_err("b = raypath((0, 0, 1), (0, 0, -1), r=0)").contains("r must be > 0"));
+        assert!(eval_err("b = raypath((0, 0, 1), (0, 0, -1), length=nope)").contains("length"));
+        // A bad op in the tail is reported (and the error is not swallowed).
+        let e = eval_err("b = raypath((0, 0, 1), (0, 0, -1), length=2) | nosuchop(1)");
+        assert!(e.contains("nosuchop"), "{e}");
+    }
+
+    #[test]
+    fn raypath_tail_can_carry_comments_and_several_ops() {
+        let (scene, _) = eval(
+            "beam = raypath((0, 0, 3), (0, 0, -1), r=0.01, length=4) # plain beam (no material)\n\
+             beam2 = raypath((1, 0, 3), (0, 0, -1), r=0.01, length=4)\n\
+               # tint it (red)\n\
+               | move(0, 1, 0)\n\
+               | mat(\"red\", color=(0, 0, 0), emissive=(1, 0, 0)) # glow, (really)\n",
+        );
+        let names = scene.part_names();
+        assert!(names.iter().any(|n| n == "beam"), "{names:?}");
+        assert!(names.iter().any(|n| n == "beam2"), "{names:?}");
+        let mesh = scene.get_part("beam2").expect("beam2");
+        assert!(
+            mesh.verts.iter().all(|v| (v.y - 1.0).abs() <= 0.0101),
+            "beam2 was moved by +1 in y"
+        );
+    }
+
+    // ---- variables (`--var` style `scene.set_scalar`) used inside trace arguments ----------------
+
+    #[test]
+    fn predefined_scalars_work_in_every_trace_statement() {
+        let mut scene = Scene::new();
+        scene.set_scalar("k", 2.5);
+        scene.set_scalar("t", 0.5);
+        scene.set_scalar("h", 4.0);
+        let src = "ground = box(2, 2, 1)\n\
+                   light(kind=\"sphere\", at=(0, 0, k * 2), power=k, radius=k / 10)\n\
+                   light(kind=\"sun\", dir=(0, 0, 0 - k))\n\
+                   camera(at=(0, 0 - k * 2, k), look=(0, 0, 0), fov=k * 10)\n\
+                   sky(power=k, bg=t)\n\
+                   d = raycast((0, 0, h + 1), (0, 0, -1))\n\
+                   beam = raypath((0, 0, h), (0, 0, -1), r=k / 100, reveal=t, length=h)\n";
+        let setup = eval_trace_script(&mut scene, src).expect("script evaluates");
+        assert!(near(setup.lights[0].pos.z, 5.0));
+        assert!(near(setup.lights[0].power, 2.5));
+        assert!(near(setup.lights[0].radius, 0.25));
+        assert!(near(setup.lights[1].dir.z, -1.0));
+        let cam = setup.camera.expect("camera");
+        assert!(near(cam.eye.y, -5.0) && near(cam.eye.z, 2.5));
+        let sky = setup.sky.expect("sky");
+        assert!(near(sky.power, 2.5) && near(sky.bg, 0.5));
+        // Box top is at z = 0.5; the ray starts at 5.
+        assert!(near(scene.get_scalar("d").expect("d"), 4.5));
+        // The beam starts at z=4 and is absorbed by the ground top at z=0.5; half of it is revealed.
+        let (lo, hi) = z_range(&scene, "beam");
+        assert!(near(hi, 4.0) && near(lo, 4.0 - 3.5 / 2.0), "{lo}..{hi}");
+        // Predefined values are left untouched.
+        assert!(near(scene.get_scalar("k").expect("k"), 2.5));
+    }
+
+    #[test]
+    fn unary_minus_in_trace_expressions() {
+        let mut scene = Scene::new();
+        scene.set_scalar("k", 2.0);
+        let setup = eval_trace_script(&mut scene, "light(at=(-k, -k * 2, -1))").expect("evaluates");
+        assert!(near(setup.lights[0].pos.x, -2.0) && near(setup.lights[0].pos.y, -4.0));
+    }
+
+    #[test]
+    fn scalars_defined_in_the_script_are_visible_in_expressions() {
+        let (_, setup) = eval(
+            "r0 = 2\n\
+             n = r0 + 1\n\
+             light(at=(n, 0 - n, n * r0))\n\
+             r0 = 10\n\
+             light(at=(r0, 0, 0))\n",
+        );
+        assert!(near(setup.lights[0].pos.z, 6.0));
+        assert!(near(setup.lights[1].pos.x, 10.0));
+    }
+
+    #[test]
+    fn expression_errors_name_the_argument() {
+        let e = eval_err("light(at=(0, 0, 1), power=missing_var)");
+        assert!(
+            e.starts_with("line 1:") && e.contains("light(): power"),
+            "{e}"
+        );
     }
 
     #[test]
