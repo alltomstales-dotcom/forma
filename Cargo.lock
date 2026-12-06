@@ -70,6 +70,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "forma-trace"
+version = "0.4.5"
+dependencies = [
+ "forma-core",
+ "forma-lang",
+]
+
+[[package]]
 name = "forma-wasm"
 version = "0.4.5"
 dependencies = [
